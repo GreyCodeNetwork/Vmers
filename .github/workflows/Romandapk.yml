@@ -1,0 +1,185 @@
+
+name: Vmers Complete Cloud Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vmers-manual-build
+  cancel-in-progress: false
+
+jobs:
+  build-vmers:
+    name: Android 15 ROM + ARM64 Engine + APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      # 1. Checkout repository
+      - name: Checkout Vmers
+        uses: actions/checkout@v4
+
+      # 2. Install dependencies
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            python3 \
+            python3-pip \
+            curl \
+            wget \
+            unzip \
+            p7zip-full \
+            xz-utils \
+            android-sdk-libsparse-utils \
+            gcc-aarch64-linux-gnu \
+            g++-aarch64-linux-gnu \
+            make \
+            cmake
+
+      # 3. Configure Java
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      # 4. Download Android NDK
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r26b
+
+      # 5. Download official Android 15 ARM64 GSI
+      - name: Download Android 15 GSI
+        env:
+          GSI_URL: https://dl.google.com/developers/android/vic/images/gsi/aosp_arm64-exp-AP3A.241005.015-12453664-884ddfd6.zip
+        run: |
+          mkdir -p roms downloads
+
+          echo "Downloading Android 15 ARM64 GSI..."
+
+          curl -fL --retry 5 --retry-delay 5 \
+            "$GSI_URL" \
+            -o downloads/aosp_arm64_a15.zip
+
+          echo "Checking downloaded archive..."
+          unzip -t downloads/aosp_arm64_a15.zip
+
+      # 6. Extract system.img
+      - name: Extract Android 15 System Image
+        run: |
+          mkdir -p downloads/gsi
+
+          unzip -o downloads/aosp_arm64_a15.zip \
+            -d downloads/gsi
+
+          SYSTEM_IMG=$(find downloads/gsi \
+            -type f -name "system.img" | head -n 1)
+
+          if [ -z "$SYSTEM_IMG" ]; then
+            echo "ERROR: system.img not found in GSI archive"
+            find downloads/gsi -maxdepth 3 -type f
+            exit 1
+          fi
+
+          cp "$SYSTEM_IMG" downloads/system.img
+
+          echo "SYSTEM_IMG=$PWD/downloads/system.img" \
+            >> "$GITHUB_ENV"
+
+          ls -lh downloads/system.img
+
+      # 7. Process Android 15 ROM
+      - name: Prepare Vmers Android 15 Guest ROM
+        run: |
+          mkdir -p roms rom_tools/work
+
+          python3 rom_tools/prepare_a15_gsi.py \
+            --input "$SYSTEM_IMG" \
+            --output "$PWD/roms/vmers_a15_arm64.7z" \
+            --work-dir "$PWD/rom_tools/work"
+
+          test -s roms/vmers_a15_arm64.7z
+
+          echo "ROM processing completed!"
+          ls -lh roms/vmers_a15_arm64.7z
+
+      # 8. Compile native ARM64 engine
+      - name: Build Vmers Native Engine
+        run: |
+          cd core_engine
+
+          make arm64 host
+
+          test -s vmers_engine_arm64
+          test -s libvmlink_shim_arm64.so
+
+      # 9. Package native binaries into APK
+      - name: Bundle Native Engine
+        run: |
+          mkdir -p host_app/app/src/main/assets/bin
+
+          cp core_engine/vmers_engine_arm64 \
+            host_app/app/src/main/assets/bin/vmers_engine
+
+          cp core_engine/libvmlink_shim_arm64.so \
+            host_app/app/src/main/assets/bin/libvmlink_shim.so
+
+      # 10. Build Android APK
+      - name: Build Vmers Android APK
+        run: |
+          cd host_app
+
+          chmod +x gradlew
+
+          ./gradlew assembleDebug --stacktrace
+
+          test -d app/build/outputs/apk/debug
+
+      # 11. Generate build information
+      - name: Generate Build Manifest
+        run: |
+          cat > roms/build_info.txt <<EOF
+          Project: Vmers
+          Guest OS: Android 15
+          API Level: 35
+          Architecture: ARM64-v8a
+          ROM: vmers_a15_arm64.7z
+          Build: GitHub Actions
+          Commit: $GITHUB_SHA
+          EOF
+
+      # 12. Upload all outputs
+      - name: Upload Complete Vmers Package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vmers-Complete-Android15-ARM64
+          path: |
+            roms/vmers_a15_arm64.7z
+            roms/build_info.txt
+            host_app/app/build/outputs/apk/debug/*.apk
+            core_engine/vmers_engine_arm64
+            core_engine/libvmlink_shim_arm64.so
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      # 13. Build summary
+      - name: Build Summary
+        if: always()
+        run: |
+          {
+            echo "## Vmers Cloud Build"
+            echo ""
+            echo "- Android 15 GSI ROM processing"
+            echo "- ARM64 native engine"
+            echo "- Android APK"
+            echo ""
+            echo "Commit: $GITHUB_SHA"
+          } >> "$GITHUB_STEP_SUMMARY"
+          
